@@ -40,14 +40,45 @@ is on that link), and the highlighted `cm-Client1` ↔ G0/1 link is where
 the packet capture ran. Right: the Link Condition panel for `cm-server`
 eth0 with the condition enabled.*
 
-**Check that the impairment is active.** Ping the server from Client 1
-before and after applying the condition. The round-trip time should jump by
-about the configured latency, and a few replies should be missing:
+**Check that the impairment is active.** Ping from Client 1 to the server
+(crossing R1 and the G0/3 link), with the link condition disabled and then
+enabled:
+
+| Disabled | Enabled (150 ms / 20 ms / 8 %) |
+|---|---|
+| ![ping, condition disabled](screenshots/sprint5_ping_disabled.png) | ![ping, condition enabled](screenshots/sprint5_ping_enabled.png) |
 
 ```text
-TODO (optional; delete this block if skipped): cm-Client1$ ping -c 20 192.168.20.100   (before: ~3 ms, 0% loss)
-TODO: cm-Client1$ ping -c 20 192.168.20.100   (after: ~100+ ms, some loss)
+# condition DISABLED
+cm-Client1:~/CS457-BlackJack-mills# ping -c 5 192.168.20.100
+64 bytes from 192.168.20.100: seq=0 ttl=63 time=5.243 ms
+64 bytes from 192.168.20.100: seq=1 ttl=63 time=3.934 ms
+64 bytes from 192.168.20.100: seq=2 ttl=63 time=3.682 ms
+64 bytes from 192.168.20.100: seq=3 ttl=63 time=2.639 ms
+64 bytes from 192.168.20.100: seq=4 ttl=63 time=3.949 ms
+5 packets transmitted, 5 packets received, 0% packet loss
+round-trip min/avg/max = 2.639/3.889/5.243 ms
+
+# condition ENABLED
+cm-Client1:~/CS457-BlackJack-mills# ping -c 5 192.168.20.100
+64 bytes from 192.168.20.100: seq=0 ttl=63 time=296.970 ms
+64 bytes from 192.168.20.100: seq=1 ttl=63 time=301.181 ms
+64 bytes from 192.168.20.100: seq=2 ttl=63 time=319.108 ms
+64 bytes from 192.168.20.100: seq=3 ttl=63 time=286.454 ms
+64 bytes from 192.168.20.100: seq=4 ttl=63 time=328.713 ms
+5 packets transmitted, 5 packets received, 0% packet loss
+round-trip min/avg/max = 286.454/306.485/328.713 ms
 ```
+
+- **Same path, much slower.** `ttl=63` in both runs (one hop through R1),
+  but the average round trip rises from **3.9 ms to 306.5 ms**. That is the
+  150 ms latency applied in each direction (2 × 150 = 300 ms) plus jitter,
+  which spreads the replies across 286–329 ms. It matches the iRTT
+  Wireshark measured on the game connection (306 ms, A.2).
+- **No pings lost in this run.** A ping survives 8 % loss in both directions
+  with probability 0.92² ≈ 85 %, so all 5 of 5 getting through happens about
+  44 % of the time (0.85⁵). The loss is visible in the game capture instead:
+  a lost SYN, two lost client moves and several lost server updates (A.2).
 
 ### Test procedure
 
