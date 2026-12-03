@@ -58,6 +58,15 @@ python3 client.py -i server.mills.edu -p 5457 -n Bob       # cm-Client2
 The network setup (addressing, DHCP, DNS, NAT) is described in
 [`sprint_4_network_report.md`](sprint_4_network_report.md).
 
+## Gameplay in CML
+
+![Blackjack running in CML: cm-Server log, cm-Client1 (Alice) and cm-Client2 (Bob)](screenshots/cml_blackjack_gameplay.png)
+
+*The server (left) and both clients running on their CML nodes. The server
+log shows each connection's address and the state machine moving through the
+round. Each client draws the shared table with ASCII-art cards and prompts
+whichever player's turn it is.*
+
 ## Command-line flags
 
 | Program | Flag | Required | Meaning |
