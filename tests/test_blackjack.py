@@ -6,6 +6,7 @@ Run from the repo root:
 
 import os
 import socket
+import struct
 import sys
 import threading
 import time
@@ -37,7 +38,7 @@ def msg(mtype, alias, payload=None):
 
 
 # --------------------------------------------------------------------------- #
-# Framing (protocol_blueprint.md section 2)
+# Framing (sprint_1_protocol.md section 2)
 # --------------------------------------------------------------------------- #
 class FramingTests(unittest.TestCase):
     def test_coalesced_frames_in_one_chunk(self):
@@ -121,11 +122,11 @@ class CardTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# FSM (fsm_specification.md) with fake sockets
+# FSM (sprint_1_fsm.md) with fake sockets
 # --------------------------------------------------------------------------- #
 class FakeConn(ClientConn):
-    def __init__(self, name):
-        super().__init__(sock=None, addr=("127.0.0.1", 0))
+    def __init__(self, name, ip="127.0.0.1"):
+        super().__init__(sock=None, addr=(ip, 0))
         self.name = name
         self.inbox = []
 
@@ -298,8 +299,85 @@ class FsmTests(unittest.TestCase):
         self.game.handle_message(b2, msg("CONNECT", "Bob"))
         self.assertEqual(b2.inbox[0]["msg_type"], "GAME_START")
         self.assertEqual(b2.inbox[0]["payload"]["seat"], "PLAYER_2")
-        self.assertEqual(b2.inbox[1]["msg_type"], "STATE_UPDATE")
+        self.assertEqual(b2.inbox[1]["msg_type"], "STATE_RESUME")
         self.assertTrue(self.game.players["PLAYER_2"].connected)
+
+    def test_drop_mid_turn_preserves_state_and_resumes(self):
+        self.join_both()
+        self.stack(["9H", "QH", "10S", "5C", "7S", "7D", "4D"])
+        self.bet_both(50)
+        g = self.game
+        g.handle_message(self.a, msg("MOVE", "Alice", {"action": "HIT"}))
+        before = (
+            list(g.players["PLAYER_1"].cards),
+            g.players["PLAYER_1"].bet,
+            g.players["PLAYER_1"].balance,
+            g.active_player,
+            g.round,
+        )
+
+        g.handle_drop(self.a, "ConnectionResetError")  # Alice crashes
+        held = self.last(self.b, "STATE_UPDATE")["payload"]["players"]
+        self.assertEqual(
+            held["PLAYER_1"]["connection"], "TEMPORARILY_DISCONNECTED"
+        )
+        self.assertEqual(held["PLAYER_1"]["rejoin_seconds_left"], 60)
+        self.assertIn(
+            "ConnectionResetError",
+            self.last(self.b, "STATE_UPDATE")["payload"]["last_event"],
+        )
+        # Bob can't act for Alice while she's gone.
+        g.handle_message(self.b, msg("MOVE", "Bob", {"action": "HIT"}))
+        self.assertEqual(self.last(self.b)["payload"]["code"], "NOT_YOUR_TURN")
+
+        a2 = FakeConn("A2")
+        g.handle_message(a2, msg("CONNECT", "Alice"))
+        p1 = g.players["PLAYER_1"]
+        self.assertEqual(
+            (p1.cards, p1.bet, p1.balance, g.active_player, g.round), before
+        )
+        for conn in (a2, self.b):  # both get STATE_RESUME
+            res = self.last(conn, "STATE_RESUME")["payload"]
+            self.assertEqual(res["resumed_player"], "PLAYER_1")
+            self.assertEqual(res["active_player"], "PLAYER_1")
+            self.assertEqual(res["players"]["PLAYER_1"]["cards"], before[0])
+            self.assertEqual(
+                res["players"]["PLAYER_1"]["connection"], "CONNECTED"
+            )
+        # ...and play continues from exactly where it stopped.
+        g.handle_message(a2, msg("MOVE", "Alice", {"action": "STAND"}))
+        self.assertEqual(g.active_player, "PLAYER_2")
+
+    def test_half_open_same_host_is_replaced(self):
+        self.join_both()
+        a2 = FakeConn("A2")  # same IP, old socket "up"
+        self.game.handle_message(a2, msg("CONNECT", "Alice"))
+        self.assertIn(self.a, self.closed)
+        self.assertIs(self.game.players["PLAYER_1"].conn, a2)
+        self.assertEqual(
+            self.last(a2, "STATE_RESUME")["payload"]["resumed_player"],
+            "PLAYER_1",
+        )
+
+    def test_same_alias_other_host_is_name_taken(self):
+        self.join_both()
+        imp = FakeConn("imposter", ip="10.9.9.9")
+        self.game.handle_message(imp, msg("CONNECT", "Alice"))
+        self.assertEqual(self.last(imp)["payload"]["code"], "NAME_TAKEN")
+        self.assertIs(self.game.players["PLAYER_1"].conn, self.a)
+
+    def test_rejoin_countdown_reminders(self):
+        self.join_both()
+        self.game.handle_drop(self.b)
+        self.game.players["PLAYER_2"].disconnected_at -= 31
+        self.game.tick()
+        self.game.tick()  # reminder sent only once
+        events = [
+            m["payload"]["last_event"]
+            for m in self.a.inbox
+            if m["msg_type"] == "STATE_UPDATE"
+        ]
+        self.assertEqual(sum("s left" in e for e in events), 1)
 
     def test_rejoin_timeout_forfeits(self):
         self.join_both()
@@ -364,6 +442,37 @@ class SocketTests(unittest.TestCase):
             self.srv.listener.close()
         except OSError:
             pass
+
+    def test_abortive_close_holds_seat_and_rejoin_resumes(self):
+        a, b = Peer(self.port), Peer(self.port)
+        a.send_raw(encode_frame(msg("CONNECT", "Alice")))
+        a.wait_for(lambda m: m["msg_type"] == "LOBBY_WAIT")
+        b.send_raw(encode_frame(msg("CONNECT", "Bob")))
+        b.wait_for(lambda m: m["msg_type"] == "GAME_START")
+        a.send_raw(encode_frame(msg("BET", "Alice", {"amount": 70})))
+        b.wait_for(
+            lambda m: m["msg_type"] == "STATE_UPDATE"
+            and m["payload"]["players"]["PLAYER_1"]["bet"] == 70
+        )
+        # Simulate client.py's Ctrl+C: close with RST, no DISCONNECT.
+        a.sock.setsockopt(
+            socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+        )
+        a.sock.close()
+        b.wait_for(
+            lambda m: m["msg_type"] == "STATE_UPDATE"
+            and m["payload"]["players"]["PLAYER_1"]["connection"]
+            == "TEMPORARILY_DISCONNECTED"
+        )
+        a2 = Peer(self.port)
+        a2.send_raw(encode_frame(msg("CONNECT", "Alice")))
+        a2.wait_for(lambda m: m["msg_type"] == "GAME_START")
+        res = a2.wait_for(lambda m: m["msg_type"] == "STATE_RESUME")
+        self.assertEqual(res["payload"]["players"]["PLAYER_1"]["bet"], 70)
+        self.assertEqual(res["payload"]["players"]["PLAYER_1"]["balance"], 430)
+        b.wait_for(lambda m: m["msg_type"] == "STATE_RESUME")
+        a2.close()
+        b.close()
 
     def test_fragmented_connect_and_coalesced_bets(self):
         a, b = Peer(self.port), Peer(self.port)

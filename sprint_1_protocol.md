@@ -4,7 +4,7 @@
 **Course:** CS 457 — Computer Networks
 **Sprint:** 1 — Application Protocol & Game State Machine Design
 
-This document is the authoritative specification for every byte exchanged between the Blackjack server and its two clients. Server and client code (including any AI-generated code) must conform to it exactly. The server-side state machine that drives these messages is specified in [`fsm_specification.md`](fsm_specification.md).
+This document is the authoritative specification for every byte exchanged between the Blackjack server and its two clients. Server and client code (including any AI-generated code) must conform to it exactly. The server-side state machine that drives these messages is specified in [`sprint_1_fsm.md`](sprint_1_fsm.md).
 
 ---
 
@@ -104,7 +104,7 @@ Every message, in both directions, is a JSON object with exactly these four top-
 
 | Key | Type | Required | Description |
 |---|---|---|---|
-| `msg_type` | string (enum) | yes | One of the 9 types in §4 (case-sensitive, uppercase) |
+| `msg_type` | string (enum) | yes | One of the 10 types in §4 (case-sensitive, uppercase) |
 | `player_id` | string | yes | Client → Server: the sender's alias. Server → Client: always `"SERVER"` |
 | `timestamp` | integer | yes | Unix epoch seconds when the sender created the message |
 | `payload` | object | yes | Type-specific fields (§4). `{}` when the type has no fields |
@@ -133,6 +133,7 @@ Every message, in both directions, is a JSON object with exactly these four top-
 | 7 | `ERROR` | Server → Client | Reject an invalid, out-of-turn, out-of-phase or malformed message |
 | 8 | `DISCONNECT` | Client → Server | Intentional quit (forfeit if a game is in progress) |
 | 9 | `GAME_OVER` | Server → Clients | Final outcome (Win / Loss / Draw / Forfeit) and final balances |
+| 10 | `STATE_RESUME` | Server → Clients | Full table sent to both players right after a dropped player reconnects (added in Sprint 5) |
 
 ### 4.1 `CONNECT` — Client → Server
 
@@ -232,6 +233,8 @@ Broadcast to **both** clients after every accepted `BET` or `MOVE`, after the de
 | `bet` | integer | Wager this round (`0` if not placed yet) |
 | `status` | string enum | `"BETTING"`, `"WAITING"`, `"PLAYING"`, `"STAND"`, `"BUST"` or `"BLACKJACK"` |
 | `connected` | boolean | `false` while the player is disconnected and the server is holding their seat for a rejoin (added in Sprint 2) |
+| `connection` | string enum | `"CONNECTED"` or `"TEMPORARILY_DISCONNECTED"` (added in Sprint 5; same meaning as `connected`, named as in the Sprint 5 spec) |
+| `rejoin_seconds_left` | integer or `null` | Seconds left in the 60 s grace period while `TEMPORARILY_DISCONNECTED`, otherwise `null` (added in Sprint 5) |
 | `result` | string enum or `null` | `"WIN"`, `"LOSS"` or `"PUSH"`, only in `ROUND_END`, otherwise `null` |
 
 ```json
@@ -304,6 +307,32 @@ Sent to every still-connected client when the game ends. The server then closes 
 {"msg_type":"GAME_OVER","player_id":"SERVER","timestamp":1759600101,"payload":{"reason":"FORFEIT","rounds_played":2,"forfeited_by":"PLAYER_2","results":{"PLAYER_1":{"alias":"Alice","final_balance":620,"net":120,"outcome":"WIN_BY_FORFEIT"},"PLAYER_2":{"alias":"Bob","final_balance":300,"net":-200,"outcome":"FORFEIT"}}}}
 ```
 
+
+### 4.10 `STATE_RESUME` — Server → Clients *(added in Sprint 5)*
+
+Sent to **both** players right after a player who dropped unexpectedly reconnects with the same alias (§5.3). The rejoining client first gets `GAME_START` (its seat and the table rules), then this message. The payload is a full `STATE_UPDATE` snapshot (§4.6) plus two fields, so either client can redraw the whole table and play continues exactly where it stopped.
+
+| Field | Type | Description |
+|---|---|---|
+| *all §4.6 fields* | | `phase`, `round`, `active_player`, `dealer`, `players`, `last_event` |
+| `resumed_player` | string enum | Seat that just reconnected: `"PLAYER_1"` or `"PLAYER_2"` |
+| `seconds_away` | integer | How long that player was disconnected |
+
+```json
+{"msg_type":"STATE_RESUME","player_id":"SERVER","timestamp":1759600140,"payload":{
+  "phase":"PLAYER_TURN","round":2,"active_player":"PLAYER_1",
+  "dealer":{"cards":["10H","??"],"value":null},
+  "players":{
+    "PLAYER_1":{"alias":"Alice","cards":["2C","JH"],"value":12,"balance":460,"bet":40,"status":"PLAYING","connected":true,"connection":"CONNECTED","rejoin_seconds_left":null,"result":null},
+    "PLAYER_2":{"alias":"Bob","cards":["5C","10C"],"value":15,"balance":440,"bet":60,"status":"WAITING","connected":true,"connection":"CONNECTED","rejoin_seconds_left":null,"result":null}
+  },
+  "last_event":"Alice reconnected after 12s. Game resumed",
+  "resumed_player":"PLAYER_1","seconds_away":12}}
+```
+*(Shown pretty-printed. On the wire it is one compact line ending in `\n`.)*
+
+**Reconnecting over a half-open connection.** If the network dropped a client without delivering a FIN or RST, the server may still think the old socket is alive. A `CONNECT` with that alias **from the same IP address** is treated as a reconnect: the server closes the stale socket and resumes the session as above. The same alias from a different address still gets `NAME_TAKEN`. The server also sets short TCP keepalive timers (10 s idle, 3 probes 5 s apart), so a silently dead client is detected in about 25 s.
+
 ---
 
 ## 5. Connection Termination & Socket Lifecycle
@@ -331,7 +360,7 @@ Server: accept()  → per-client buffer → [dispatch to FSM] → on GAME_OVER/C
 
 - **In `WAITING_FOR_PLAYERS`:** the seat is freed and no `GAME_OVER` is sent (no game has started).
 - **After `GAME_START`, intentional `DISCONNECT`:** the game ends immediately. The leaving player's current bet is lost, and the server sends `GAME_OVER` with `reason:"FORFEIT"` to the remaining player (`outcome:"WIN_BY_FORFEIT"`), then moves to `CLEANUP`.
-- **After `GAME_START`, unexpected drop:** the seat and all of the player's state are kept for `REJOIN_TIMEOUT` (60 s). The player rejoins by connecting again and sending `CONNECT` with the same alias; the server replies with `GAME_START` and a full `STATE_UPDATE`. If they do not return in time, it is handled as a forfeit (previous rule). See `concurrency_design.md` Section 2.6.
+- **After `GAME_START`, unexpected drop:** the seat and all of the player's state are kept for `REJOIN_TIMEOUT` (60 s). The player rejoins by connecting again and sending `CONNECT` with the same alias; the server replies with `GAME_START`, then sends `STATE_RESUME` (§4.10) to both players. *(Sprint 5: `STATE_RESUME` replaced the plain `STATE_UPDATE` used here before.)* If they do not return in time, it is handled as a forfeit (previous rule). See `sprint_2_concurrency.md` Section 2.6.
 - **If both players are gone and neither rejoins in time:** go straight to `CLEANUP` with no one to notify.
 
 ### 5.4 The TCP EOF (0-byte) rule

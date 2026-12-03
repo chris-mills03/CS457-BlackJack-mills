@@ -2,7 +2,7 @@
 """CS457 Blackjack client (Sprint 3).
 
 Connects to the Blackjack server over TCP, speaks the newline-delimited JSON
-protocol in ``protocol_blueprint.md`` and renders the table in the terminal.
+protocol in ``sprint_1_protocol.md`` and renders the table in the terminal.
 
 Usage:
     python3 client.py -h
@@ -15,6 +15,8 @@ Commands while playing:
     s | stand                 end your turn
     help                      show the commands
     q | quit                  leave the game (forfeits a game in progress)
+    Ctrl+C                    drop the connection WITHOUT quitting; rerun
+                              with the same -n alias within 60 s to rejoin
 
 Author: Christopher Aidan Mills -- CS 457 Computer Networks
 """
@@ -24,6 +26,7 @@ import json
 import os
 import re
 import socket
+import struct
 import sys
 import threading
 import time
@@ -39,11 +42,13 @@ HELP_TEXT = """Commands:
   h / hit                   take another card on your turn
   s / stand                 end your turn
   help                      show this help
-  q / quit                  leave the game (forfeits a game in progress)"""
+  q / quit                  leave the game (forfeits a game in progress)
+  Ctrl+C                    drop the connection without quitting; rerun
+                            with the same -n alias within 60 s to rejoin"""
 
 
 # --------------------------------------------------------------------------- #
-# Framing: newline-delimited JSON (protocol_blueprint.md section 2)
+# Framing: newline-delimited JSON (sprint_1_protocol.md section 2)
 # --------------------------------------------------------------------------- #
 class FrameTooLarge(Exception):
     """Raised when the server sends more than MAX_FRAME bytes without \\n."""
@@ -170,9 +175,11 @@ class Display:
 class BlackjackClient:
     """Network reader on the main thread; keyboard on a daemon thread."""
 
-    def __init__(self, sock, alias):
+    def __init__(self, sock, alias, hostname="<server>", port=5457):
         self.sock = sock
         self.alias = alias
+        self.hostname = hostname  # only used to print the rejoin command
+        self.port = port
         self.out = Display()
         self.send_lock = threading.Lock()
         self.inbuf = bytearray()
@@ -279,9 +286,16 @@ class BlackjackClient:
                     if self.done:
                         break
         except KeyboardInterrupt:
-            self.out.show("\nCtrl+C pressed, leaving the table...")
-            self.quit("ctrl+c")
-            return 0
+            # Ctrl+C is an ABRUPT disconnect, not a quit: no DISCONNECT
+            # message is sent, so the server holds this seat for a rejoin.
+            # (Type 'quit' to leave the game and forfeit.)
+            self.abort_connection()
+            self.out.show(
+                "\nCtrl+C: connection dropped (no DISCONNECT sent). "
+                "Your seat is held for 60 s."
+            )
+            self.show_rejoin_hint()
+            return 130
         finally:
             try:
                 self.sock.close()
@@ -295,7 +309,34 @@ class BlackjackClient:
         if self.done:
             return 0
         self.out.show("[ERROR] Connection to server lost.")
+        if self.seat:
+            self.show_rejoin_hint()
         return 1
+
+    def abort_connection(self):
+        """Close with TCP RST (abortive close) to simulate a crash.
+
+        SO_LINGER with a zero timeout makes close() discard unsent data and
+        send RST instead of the normal FIN handshake, so the server's recv()
+        raises ConnectionResetError, as it would after a crash or reset.
+        """
+        try:
+            self.sock.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+            )
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def show_rejoin_hint(self):
+        self.out.show(
+            "To rejoin with your saved state, run:\n"
+            f"  python3 client.py -i {self.hostname} -p {self.port} "
+            f"-n {self.alias}"
+        )
 
     def handle_message(self, msg):
         if not isinstance(msg, dict) or not isinstance(
@@ -316,6 +357,9 @@ class BlackjackClient:
         elif mtype == "STATE_UPDATE":
             self.state = payload
             self.render_state(payload)
+        elif mtype == "STATE_RESUME":
+            self.state = payload
+            self.render_resume(payload)
         elif mtype == "ERROR":
             self.on_error(payload)
         elif mtype == "GAME_OVER":
@@ -337,7 +381,7 @@ class BlackjackClient:
             f"PLAYER_2: {players.get('PLAYER_2')}".center(WIDTH)
         )
         self.out.show(
-            f"Balance {payload.get('starting_balance')}  |  "
+            f"Start balance {payload.get('starting_balance')}  |  "
             f"{payload.get('max_rounds')} rounds  |  bets "
             f"{payload.get('min_bet')}-{payload.get('max_bet')}".center(WIDTH)
         )
@@ -388,7 +432,12 @@ class BlackjackClient:
                 f" value {p.get('value') if p.get('cards') else '-'}"
             )
             lines.extend(hand_art(p.get("cards")))
-            extra = "" if p.get("connected", True) else "  ** DISCONNECTED **"
+            extra = (
+                ""
+                if p.get("connected", True)
+                else f"  ** TEMPORARILY DISCONNECTED "
+                f"({p.get('rejoin_seconds_left', '?')}s to rejoin) **"
+            )
             result = f"  => {p['result']}" if p.get("result") else ""
             lines.append(
                 f"   bet {p.get('bet'):<4} balance "
@@ -411,13 +460,43 @@ class BlackjackClient:
         lines.append(self.turn_status(st))  # last line: what to do now
         self.out.show("\n".join(lines))
 
+    def render_resume(self, st):
+        """Banner + full table after a player reconnects (STATE_RESUME)."""
+        seat = st.get("resumed_player")
+        who = st.get("players", {}).get(seat, {}).get("alias", seat)
+        if seat == self.seat:
+            text = (
+                "RECONNECTED: your seat, cards, bet and balance are restored"
+            )
+        else:
+            text = f"{who} RECONNECTED after {st.get('seconds_away', '?')}s"
+        self.out.show(
+            "\n"
+            + "*" * WIDTH
+            + "\n"
+            + "STATE_RESUME".center(WIDTH)
+            + "\n"
+            + text.center(WIDTH)
+            + "\n"
+            + "*" * WIDTH
+        )
+        self.render_state(st)
+
+    def waiting_on(self, player, doing):
+        """'Waiting for X to <doing>...', or a reconnect countdown."""
+        name = player.get("alias", "the other player")
+        if player.get("connected", True):
+            return f" Waiting for {name} to {doing}..."
+        left = player.get("rejoin_seconds_left")
+        left = f", {left}s left" if left is not None else ""
+        return f" Waiting for {name} to reconnect{left}..."
+
     def turn_status(self, st):
         """One clear line telling the user what to do (or who to wait for)."""
         players = st.get("players", {})
         me = players.get(self.seat, {})
         others = [p for s, p in players.items() if s != self.seat]
         other = others[0] if others else {}
-        other_name = other.get("alias", "the other player")
         phase = st.get("phase")
         if phase == "BETTING":
             if me.get("bet", 0) == 0:
@@ -426,15 +505,12 @@ class BlackjackClient:
                     f" >>> YOUR TURN: place your bet "
                     f"({self.rules.get('min_bet', 10)}-{hi}), e.g. 50"
                 )
-            return f" Waiting for {other_name} to bet..."
+            return self.waiting_on(other, "bet")
         if phase == "PLAYER_TURN":
             if st.get("active_player") == self.seat:
                 return " >>> YOUR TURN: type 'hit' (h) or 'stand' (s)"
             active = players.get(st.get("active_player"), {})
-            return (
-                f" Waiting for {active.get('alias', 'Player 2')} "
-                f"({st.get('active_player')})..."
-            )
+            return self.waiting_on(active, f"play ({st.get('active_player')})")
         if phase == "DEALER_TURN":
             return " Dealer is playing..."
         return " Round complete."
@@ -571,7 +647,7 @@ def main(argv=None):
         f"{args.port}..."
     )
     sock = connect(server_ip, args.port, args.hostname)
-    return BlackjackClient(sock, alias).run()
+    return BlackjackClient(sock, alias, args.hostname, args.port).run()
 
 
 if __name__ == "__main__":

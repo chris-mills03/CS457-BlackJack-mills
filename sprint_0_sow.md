@@ -48,7 +48,7 @@ If a player has the same amount of money as they started with at the end of the 
 ### 2.1 Message Transport & Serialization Format
 - **Transport Protocol:** TCP
 - **Serialization Format:** JSON (UTF-8)
-- **Framing Mechanism:** Newline-delimited (`\n`) JSON payloads. Full rules, wire examples and receiver logic are in [`protocol_blueprint.md`](protocol_blueprint.md).
+- **Framing Mechanism:** Newline-delimited (`\n`) JSON payloads. Full rules, wire examples and receiver logic are in [`sprint_1_protocol.md`](sprint_1_protocol.md).
 
 ### 2.2 Message Schema Definitions
 
@@ -63,7 +63,7 @@ If a player has the same amount of money as they started with at the end of the 
 8. `DISCONNECT` (Client -> Server): Intentional quit (forfeit if a game is in progress).
 9. `GAME_OVER` (Server -> Clients): Win / Loss / Draw / Forfeit outcome with final balances.
 
-Complete schemas (keys, data types, sample payloads) are defined in [`protocol_blueprint.md`](protocol_blueprint.md).
+Complete schemas (keys, data types, sample payloads) are defined in [`sprint_1_protocol.md`](sprint_1_protocol.md).
 
 #### Example JSON Protocol Schema:
 ```json
@@ -80,7 +80,7 @@ Complete schemas (keys, data types, sample payloads) are defined in [`protocol_b
 ---
 
 ### 2.3 Game State Machine (FSM) Design (Sprint 1 Deliverable)
-- **State Transitions:** `INIT` -> `WAITING_FOR_PLAYERS` -> `GAME_START` -> `BETTING` -> `DEALING` -> `PLAYER_TURN` <-> `EVALUATE_MOVE` -> `DEALER_TURN` -> `ROUND_END` -> (`BETTING` for the next round | `GAME_OVER`) -> `CLEANUP`. The full Mermaid diagram and error/disconnect handling are in [`fsm_specification.md`](fsm_specification.md).
+- **State Transitions:** `INIT` -> `WAITING_FOR_PLAYERS` -> `GAME_START` -> `BETTING` -> `DEALING` -> `PLAYER_TURN` <-> `EVALUATE_MOVE` -> `DEALER_TURN` -> `ROUND_END` -> (`BETTING` for the next round | `GAME_OVER`) -> `CLEANUP`. The full Mermaid diagram and error/disconnect handling are in [`sprint_1_fsm.md`](sprint_1_fsm.md).
 
 ---
 

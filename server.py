@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """CS457 Blackjack game server (Sprint 3).
 
-Implements the protocol in ``protocol_blueprint.md``, the game state machine in
-``fsm_specification.md`` and the single-threaded ``selectors``
-concurrency model in ``concurrency_design.md``.
+Implements the protocol in ``sprint_1_protocol.md``, the game state machine in
+``sprint_1_fsm.md`` and the single-threaded ``selectors``
+concurrency model in ``sprint_2_concurrency.md``.
 
 Usage:
     python3 server.py -h
@@ -24,7 +24,7 @@ import time
 from enum import Enum
 
 # --------------------------------------------------------------------------- #
-# Configuration (fsm_specification.md, INIT state)
+# Configuration (sprint_1_fsm.md, INIT state)
 # --------------------------------------------------------------------------- #
 LISTEN_HOST = "0.0.0.0"
 MAX_FRAME = 65536  # bytes, including the terminating b"\n"
@@ -34,6 +34,10 @@ MAX_ROUNDS = 5
 MIN_BET = 10
 MAX_BET = 500
 REJOIN_TIMEOUT = 60  # seconds a dropped player's seat is held
+REJOIN_REMINDERS = (30, 10)  # broadcast a countdown at these seconds left
+# TCP keepalive: notice a silently dead peer (no FIN/RST, e.g. a cable pull
+# or a heavily impaired link) after about 10 + 3 * 5 = 25 s of silence.
+KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, KEEPALIVE_COUNT = 10, 5, 3
 SELECT_TIMEOUT = 1.0  # seconds; lets the loop check rejoin timers
 
 SEATS = ("PLAYER_1", "PLAYER_2")
@@ -53,7 +57,7 @@ log = logging.getLogger("blackjack.server")
 
 
 # --------------------------------------------------------------------------- #
-# Framing: newline-delimited JSON (protocol_blueprint.md section 2)
+# Framing: newline-delimited JSON (sprint_1_protocol.md section 2)
 # --------------------------------------------------------------------------- #
 class FrameTooLarge(Exception):
     """Raised when a peer sends more than MAX_FRAME bytes without a newline."""
@@ -168,7 +172,7 @@ def hand_value(cards):
 # Server-side records
 # --------------------------------------------------------------------------- #
 class State(Enum):
-    """FSM states, exactly as listed in fsm_specification.md."""
+    """FSM states, exactly as listed in sprint_1_fsm.md."""
 
     INIT = "INIT"
     WAITING_FOR_PLAYERS = "WAITING_FOR_PLAYERS"
@@ -212,6 +216,7 @@ class Player:
         self.conn = conn
         self.connected = True
         self.disconnected_at = None
+        self.reminders_sent = set()
         self.balance = STARTING_BALANCE
         self.wins = self.losses = self.pushes = 0
         self.reset_round()
@@ -223,7 +228,7 @@ class Player:
         self.result = None
 
     def to_payload(self):
-        """Player object for STATE_UPDATE (protocol_blueprint.md 4.6)."""
+        """Player object for STATE_UPDATE (sprint_1_protocol.md 4.6)."""
         return {
             "alias": self.alias,
             "cards": list(self.cards),
@@ -232,12 +237,32 @@ class Player:
             "bet": self.bet,
             "status": self.status,
             "connected": self.connected,
+            "connection": (
+                "CONNECTED" if self.connected else "TEMPORARILY_DISCONNECTED"
+            ),
+            "rejoin_seconds_left": self.rejoin_seconds_left(),
             "result": self.result,
         }
 
+    def rejoin_seconds_left(self):
+        """Seconds left in the grace period, or None while connected."""
+        if self.connected or self.disconnected_at is None:
+            return None
+        waited = time.monotonic() - self.disconnected_at
+        return max(0, int(round(REJOIN_TIMEOUT - waited)))
+
+    def summary(self):
+        """One-line description of the state held for this player."""
+        return (
+            f"{self.seat} {self.alias}: balance {self.balance}, "
+            f"bet {self.bet}, cards {self.cards or '[]'} "
+            f"(value {hand_value(self.cards)}), status {self.status}, "
+            f"W/L/P {self.wins}/{self.losses}/{self.pushes}"
+        )
+
 
 # --------------------------------------------------------------------------- #
-# Game state machine (fsm_specification.md)
+# Game state machine (sprint_1_fsm.md)
 # --------------------------------------------------------------------------- #
 class BlackjackGame:
     """Owns all game state. Has no socket code: it hands outgoing messages to
@@ -313,8 +338,12 @@ class BlackjackGame:
             return "ROUND_END"
         return "BETTING"
 
-    def broadcast_state(self, event):
-        """Send one identical full-table snapshot to both players."""
+    def broadcast_state(self, event, msg_type="STATE_UPDATE", extra=None):
+        """Send one identical full-table snapshot to both players.
+
+        ``msg_type`` is STATE_UPDATE normally and STATE_RESUME right after a
+        player rejoins; ``extra`` adds type-specific payload fields.
+        """
         self.last_event = event
         payload = {
             "phase": self._phase(),
@@ -324,9 +353,10 @@ class BlackjackGame:
             "players": {s: p.to_payload() for s, p in self.players.items()},
             "last_event": event,
         }
-        msg = make_msg("STATE_UPDATE", payload)
+        payload.update(extra or {})
+        msg = make_msg(msg_type, payload)
         log.info(
-            "STATE_UPDATE [%s r%d] %s", payload["phase"], self.round, event
+            "%s [%s r%d] %s", msg_type, payload["phase"], self.round, event
         )
         for player in self.players.values():
             self._send_to(player, msg)
@@ -372,8 +402,12 @@ class BlackjackGame:
         elif mtype == "DISCONNECT":
             self._on_quit(conn)
 
-    def handle_drop(self, conn):
-        """CLIENT_DISCONNECTED: socket hit EOF / reset / broken pipe."""
+    def handle_drop(self, conn, reason="connection lost"):
+        """CLIENT_DISCONNECTED: socket hit EOF / reset / broken pipe.
+
+        ``reason`` names what was caught (e.g. ``ConnectionResetError``) so
+        the log shows how the connection ended.
+        """
         seat = conn.seat
         if seat is None or seat not in self.players:
             return
@@ -389,25 +423,61 @@ class BlackjackGame:
         player.conn = None
         player.connected = False
         player.disconnected_at = time.monotonic()
-        self.broadcast_state(
-            f"{player.alias} disconnected, waiting "
-            f"{REJOIN_TIMEOUT}s for them to rejoin"
+        player.reminders_sent = set()
+        log.warning(
+            "%s (%s) dropped: %s -> TEMPORARILY_DISCONNECTED, holding seat "
+            "for %ds",
+            player.alias,
+            seat,
+            reason,
+            REJOIN_TIMEOUT,
         )
+        self.log_preserved_state()
+        self.broadcast_state(
+            f"{player.alias} disconnected ({reason}). Waiting "
+            f"{REJOIN_TIMEOUT}s for them to reconnect..."
+        )
+
+    def log_preserved_state(self):
+        """Log the full game state the server is holding in memory."""
+        log.info(
+            "PRESERVED STATE: round %d/%d, phase %s, active %s, dealer %s",
+            self.round,
+            MAX_ROUNDS,
+            self._phase(),
+            self.active_player,
+            self.dealer_cards or "[]",
+        )
+        for player in self.players.values():
+            log.info(
+                "PRESERVED STATE: %s [%s]",
+                player.summary(),
+                (
+                    "connected"
+                    if player.connected
+                    else "TEMPORARILY_DISCONNECTED"
+                ),
+            )
 
     def tick(self):
         """Called about once a second: fire REJOIN_TIMEOUT events."""
         if self.state not in IN_GAME_STATES:
             return
-        now = time.monotonic()
         for seat, player in list(self.players.items()):
-            if (
-                not player.connected
-                and player.disconnected_at is not None
-                and now - player.disconnected_at >= REJOIN_TIMEOUT
-            ):
+            left = player.rejoin_seconds_left()
+            if left is None:
+                continue
+            if left <= 0:
                 log.info("REJOIN_TIMEOUT for %s (%s)", player.alias, seat)
                 self._forfeit(seat)
                 return
+            for mark in REJOIN_REMINDERS:
+                if left <= mark and mark not in player.reminders_sent:
+                    player.reminders_sent.add(mark)
+                    self.broadcast_state(
+                        f"Still waiting for {player.alias} to reconnect "
+                        f"({left}s left)"
+                    )
 
     # ----- CONNECT / lobby ------------------------------------------------ #
     def _on_connect(self, conn, msg):
@@ -457,6 +527,23 @@ class BlackjackGame:
         held = self._player_by_alias(alias)
         if held is not None and not held.connected:
             self._rejoin(conn, held)
+        elif held is not None and held.conn.addr[0] == conn.addr[0]:
+            # Same alias from the same host while the old socket still looks
+            # alive: the old connection is half-open (the network dropped it
+            # without a FIN/RST). Replace it instead of refusing the player.
+            old = held.conn
+            log.warning(
+                "%s reconnected from %s while %r looked alive: replacing "
+                "the stale (half-open) connection",
+                alias,
+                conn.addr[0],
+                old,
+            )
+            old.seat = old.alias = None  # its close must not drop the seat
+            self._close(old)
+            held.connected = False
+            held.disconnected_at = time.monotonic()
+            self._rejoin(conn, held)
         elif held is not None:
             self._error(
                 conn,
@@ -493,13 +580,33 @@ class BlackjackGame:
         self._enter_betting("Game started! Round 1: place your bets")
 
     def _rejoin(self, conn, player):
+        """Re-attach a returning player's new socket to their held seat."""
+        away = time.monotonic() - (player.disconnected_at or time.monotonic())
         conn.seat, conn.alias = player.seat, player.alias
         player.conn = conn
         player.connected = True
         player.disconnected_at = None
-        log.info("%s rejoined as %s", player.alias, player.seat)
+        log.info(
+            "%s rejoined as %s from %s:%d after %.1fs; re-attached socket "
+            "to the held session",
+            player.alias,
+            player.seat,
+            conn.addr[0],
+            conn.addr[1],
+            away,
+        )
+        # Seat and table rules first (the new client has neither), then the
+        # full table to BOTH clients so play resumes from the same state.
         self._send(conn, self._game_start_msg(player.seat))
-        self.broadcast_state(f"{player.alias} rejoined")
+        self.broadcast_state(
+            f"{player.alias} reconnected after {away:.0f}s. Game resumed",
+            msg_type="STATE_RESUME",
+            extra={
+                "resumed_player": player.seat,
+                "seconds_away": int(round(away)),
+            },
+        )
+        self.log_preserved_state()
 
     # ----- BETTING -------------------------------------------------------- #
     def _enter_betting(self, event):
@@ -577,7 +684,7 @@ class BlackjackGame:
         self._dealer_turn(event)
 
     def _on_move(self, conn, msg):
-        # Checks in the order given by concurrency_design.md section 4.
+        # Checks in the order given by sprint_2_concurrency.md section 4.
         if self.state != State.PLAYER_TURN:
             self._error(
                 conn, "WRONG_PHASE", "It is not the playing phase", "MOVE"
@@ -646,7 +753,7 @@ class BlackjackGame:
         self._round_end()
 
     def _settle(self, player):
-        """Apply fsm_specification.md section 2.2 to one player."""
+        """Apply sprint_1_fsm.md section 2.2 to one player."""
         dealer = hand_value(self.dealer_cards)
         dealer_bj = dealer == 21 and len(self.dealer_cards) == 2
         value = hand_value(player.cards)
@@ -760,7 +867,7 @@ class BlackjackGame:
 
 
 # --------------------------------------------------------------------------- #
-# Network layer: single-threaded selectors event loop (concurrency_design.md)
+# Network layer: single-threaded selectors event loop (sprint_2_concurrency.md)
 # --------------------------------------------------------------------------- #
 class BlackjackServer:
     """Accepts connections and moves bytes; all game logic is in the FSM."""
@@ -812,7 +919,7 @@ class BlackjackServer:
         except BlockingIOError:
             return
         sock.setblocking(False)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        enable_keepalive(sock)
         conn = ClientConn(sock, addr)
         self.sel.register(sock, selectors.EVENT_READ, data=conn)
         log.info("Accepted connection from %s:%d", *addr)
@@ -829,12 +936,17 @@ class BlackjackServer:
             TimeoutError,
             OSError,
         ) as exc:
-            log.warning("%r connection lost abruptly: %s", conn, exc)
-            self._drop(conn)
+            log.warning(
+                "%r connection lost abruptly: caught %s: %s",
+                conn,
+                type(exc).__name__,
+                exc,
+            )
+            self._drop(conn, type(exc).__name__)
             return
         if not data:  # EOF: peer sent FIN
             log.info("%r closed the connection (EOF)", conn)
-            self._drop(conn)
+            self._drop(conn, "EOF (TCP FIN)")
             return
         if conn.closing:
             return  # ignore input while closing
@@ -851,7 +963,7 @@ class BlackjackServer:
                     None,
                 ),
             )
-            self.game.handle_drop(conn)
+            self.game.handle_drop(conn, "MESSAGE_TOO_LARGE")
             self.close_conn(conn, after_flush=True)
             return
         for msg in frames:
@@ -892,9 +1004,11 @@ class BlackjackServer:
         ) as exc:
             # Never re-enter the FSM from inside one of its own handlers:
             # close now, report CLIENT_DISCONNECTED after the event finishes.
-            log.warning("%r send failed: %s", conn, exc)
+            log.warning(
+                "%r send failed: caught %s: %s", conn, type(exc).__name__, exc
+            )
             self._really_close(conn)
-            self.pending_drops.append(conn)
+            self.pending_drops.append((conn, type(exc).__name__))
             return
         if conn.outbuf:
             self._set_events(
@@ -913,14 +1027,15 @@ class BlackjackServer:
             pass
 
     # ----- closing --------------------------------------------------------- #
-    def _drop(self, conn):
+    def _drop(self, conn, reason="connection lost"):
         """Unexpected drop: close the socket; the FSM holds the seat."""
         self._really_close(conn)
-        self.game.handle_drop(conn)
+        self.game.handle_drop(conn, reason)
 
     def _process_pending_drops(self):
         while self.pending_drops:
-            self.game.handle_drop(self.pending_drops.pop(0))
+            conn, reason = self.pending_drops.pop(0)
+            self.game.handle_drop(conn, reason)
 
     def close_conn(self, conn, after_flush=False):
         """Close now, or once everything queued for this client is sent."""
@@ -940,6 +1055,28 @@ class BlackjackServer:
         except OSError:
             pass
         log.info("Closed connection %r", conn)
+
+
+def enable_keepalive(sock):
+    """Turn on TCP keepalive with short timers where the OS allows it.
+
+    The defaults (about 2 hours idle on Linux) would never notice a client
+    whose link silently died. These options exist on Linux (the CML nodes);
+    on other systems only SO_KEEPALIVE itself is set.
+    """
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for name, value in (
+        ("TCP_KEEPIDLE", KEEPALIVE_IDLE),
+        ("TCP_KEEPINTVL", KEEPALIVE_INTERVAL),
+        ("TCP_KEEPCNT", KEEPALIVE_COUNT),
+    ):
+        if hasattr(socket, name):
+            try:
+                sock.setsockopt(
+                    socket.IPPROTO_TCP, getattr(socket, name), value
+                )
+            except OSError:
+                pass
 
 
 # --------------------------------------------------------------------------- #

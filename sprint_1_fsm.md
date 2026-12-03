@@ -4,7 +4,7 @@
 **Course:** CS 457 — Computer Networks
 **Sprint:** 1 — Application Protocol & Game State Machine Design
 
-This document specifies the **server-side** game engine. The server owns all game state and acts as the dealer. Two clients occupy seats `PLAYER_1` and `PLAYER_2`. Message formats are defined in [`protocol_blueprint.md`](protocol_blueprint.md).
+This document specifies the **server-side** game engine. The server owns all game state and acts as the dealer. Two clients occupy seats `PLAYER_1` and `PLAYER_2`. Message formats are defined in [`sprint_1_protocol.md`](sprint_1_protocol.md).
 
 ---
 
@@ -110,15 +110,15 @@ All of these are handled **without crashing the server loop and without changing
 
 ### 3.1 Disconnect handling
 
-*(Updated in Sprint 2 to allow rejoining; see `concurrency_design.md` Section 2.6.)*
+*(Updated in Sprint 2 to allow rejoining, and in Sprint 5 to add `STATE_RESUME`; see `sprint_2_concurrency.md` Section 2.6.)*
 
 A `DISCONNECT` message raises **`PLAYER_QUIT(seat)`**. An unexpected drop (`recv()` EOF without `DISCONNECT`, `ConnectionResetError`, `ConnectionAbortedError`, `BrokenPipeError`, `TimeoutError`) raises **`CLIENT_DISCONNECTED(seat)`**. A drop that is not followed by a rejoin within `REJOIN_TIMEOUT` (60 s) raises **`REJOIN_TIMEOUT(seat)`**.
 
 | Event | Current state | Action | Next state |
 |---|---|---|---|
 | any disconnect | `WAITING_FOR_PLAYERS` | Free the seat. A later `CONNECT` takes `PLAYER_1` | `WAITING_FOR_PLAYERS` |
-| `CLIENT_DISCONNECTED` | `BETTING`, `PLAYER_TURN`, `ROUND_END` | Keep the seat and all player state, set `connected: false`, start the rejoin timer, broadcast `STATE_UPDATE`. Wait whenever the game needs this player's input | unchanged (paused if waiting on this player) |
-| `CONNECT` with a held seat's alias | `BETTING`, `PLAYER_TURN`, `ROUND_END` | Bind the new socket to the seat, set `connected: true`, send it `GAME_START` + `STATE_UPDATE`, broadcast `STATE_UPDATE` | unchanged (resumes) |
+| `CLIENT_DISCONNECTED` | `BETTING`, `PLAYER_TURN`, `ROUND_END` | Keep the seat and all player state, mark it `TEMPORARILY_DISCONNECTED` (`connected: false`), start the rejoin timer, broadcast `STATE_UPDATE`. Wait whenever the game needs this player's input | unchanged (paused if waiting on this player) |
+| `CONNECT` with a held seat's alias | `BETTING`, `PLAYER_TURN`, `ROUND_END` | Bind the new socket to the seat, set `connected: true`, send it `GAME_START`, then send `STATE_RESUME` to both players | unchanged (resumes) |
 | `PLAYER_QUIT` or `REJOIN_TIMEOUT` | `BETTING`, `PLAYER_TURN`, `ROUND_END` | The leaving seat forfeits its current bet. Send `GAME_OVER` (`reason:"FORFEIT"`, remaining player `WIN_BY_FORFEIT`) | `GAME_OVER` → `CLEANUP` |
 | Both players gone and no rejoin in time | any game state | No one to notify | `CLEANUP` |
 | any disconnect | `GAME_OVER` / `CLEANUP` | Ignore (already ending) | unchanged |

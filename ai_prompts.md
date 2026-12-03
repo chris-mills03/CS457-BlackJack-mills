@@ -3,7 +3,7 @@
 **Author:** Christopher Aidan Mills
 **Course:** CS 457 — Computer Networks
 
-AI coding assistants tend to produce generic socket boilerplate: a single `recv(1024)` treated as one message, ad-hoc string commands, and no EOF handling. This document records the prompts I use to stop that and force the AI to implement **my** protocol ([`protocol_blueprint.md`](protocol_blueprint.md)) and **my** state machine ([`fsm_specification.md`](fsm_specification.md)) exactly.
+AI coding assistants tend to produce generic socket boilerplate: a single `recv(1024)` treated as one message, ad-hoc string commands, and no EOF handling. This document records the prompts I use to stop that and force the AI to implement **my** protocol ([`protocol_blueprint.md`](sprint_1_protocol.md)) and **my** state machine ([`fsm_specification.md`](sprint_1_fsm.md)) exactly.
 
 ## 1. Constraint Strategy
 

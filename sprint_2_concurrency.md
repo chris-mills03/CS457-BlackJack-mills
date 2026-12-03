@@ -4,7 +4,7 @@
 **Course:** CS 457 — Computer Networks
 **Sprint:** 2 — Game Behavior & Server Concurrency Architecture Design
 
-This document describes how the Blackjack server handles both clients at once, keeps the game state consistent, enforces turns, and keeps both players' screens in sync. It builds on the Sprint 1 specs: [`protocol_blueprint.md`](protocol_blueprint.md) (messages and framing) and [`fsm_specification.md`](fsm_specification.md) (game state machine).
+This document describes how the Blackjack server handles both clients at once, keeps the game state consistent, enforces turns, and keeps both players' screens in sync. It builds on the Sprint 1 specs: [`sprint_1_protocol.md`](sprint_1_protocol.md) (messages and framing) and [`sprint_1_fsm.md`](sprint_1_fsm.md) (game state machine).
 
 ---
 
@@ -58,7 +58,7 @@ When a player drops unexpectedly during a game, the server saves their place ins
 1. **Hold the seat.** The seat stays assigned to that alias and everything about the player is kept in server memory: cards, bet, balance, and scores. Only the socket is removed. The player is marked `connected: false` and a rejoin timer starts (`REJOIN_TIMEOUT = 60` seconds).
 2. **Tell the other player.** A `STATE_UPDATE` is broadcast with `last_event: "Bob disconnected, waiting 60s for him to rejoin"`.
 3. **Pause only when needed.** The other player can keep playing their own turn. When the game needs input from the missing player (their bet or their turn), it waits. Any `MOVE`/`BET` from the other player during that wait still gets the normal `NOT_YOUR_TURN` / `WRONG_PHASE` errors.
-4. **Rejoin.** The player reconnects and sends `CONNECT` with the **same alias**. Because that alias matches a held seat, the server binds the new socket to the old seat instead of returning `NAME_TAKEN`. It sends that player `GAME_START` (their seat and the table rules) followed by a `STATE_UPDATE` snapshot of the current table. Every `STATE_UPDATE` is a full snapshot, so this one message is enough for the client to redraw everything. The other player gets a `STATE_UPDATE` with `last_event: "Bob rejoined"`, and the game continues where it left off.
+4. **Rejoin.** The player reconnects and sends `CONNECT` with the **same alias**. Because that alias matches a held seat, the server binds the new socket to the old seat instead of returning `NAME_TAKEN`. It sends that player `GAME_START` (their seat and the table rules), then sends `STATE_RESUME` to **both** players: a full snapshot of the current table plus which seat reconnected (Sprint 5; before that it was a plain `STATE_UPDATE`). The snapshot is enough for either client to redraw everything, and the game continues where it left off.
 5. **Timeout.** If the player has not rejoined within 60 seconds, the server treats it as a forfeit, exactly like a `DISCONNECT`. If **both** players are disconnected and neither returns in time, the game is cleaned up with no one to notify.
 
 The saved state lives in server memory, so it survives a client disconnect but not a server restart. Handling a server restart is out of scope for this project.
@@ -228,7 +228,7 @@ sequenceDiagram
     end
 ```
 
-This diagram uses all nine message types in the protocol: `CONNECT`, `LOBBY_WAIT`, `GAME_START`, `BET`, `MOVE`, `STATE_UPDATE`, `ERROR`, `DISCONNECT` and `GAME_OVER`.
+This diagram uses the nine message types defined in Sprint 1 (`STATE_RESUME`, added in Sprint 5, appears in diagram 7.2): `CONNECT`, `LOBBY_WAIT`, `GAME_START`, `BET`, `MOVE`, `STATE_UPDATE`, `ERROR`, `DISCONNECT` and `GAME_OVER`.
 
 **Walkthrough:**
 1. **Waiting / joined (1–7).** Alice connects and is told to wait. When Bob connects, each player gets `GAME_START` with their seat, and both get the opening `STATE_UPDATE` for betting.
@@ -254,8 +254,8 @@ sequenceDiagram
         C2->>S: CONNECT (player_id: Bob)
         Note over S: Alias matches held seat PLAYER_2<br/>Bind new socket to that seat
         S-->>C2: GAME_START (seat: PLAYER_2)
-        S-->>C2: STATE_UPDATE (full current table)
-        S-->>C1: STATE_UPDATE (Bob rejoined)
+        S-->>C2: STATE_RESUME (full current table)
+        S-->>C1: STATE_RESUME (Bob reconnected)
         Note over C1,C2: Game continues where it left off
     else Timer expires
         Note over S: Bob forfeits, free his seat
