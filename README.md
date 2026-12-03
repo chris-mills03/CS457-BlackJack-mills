@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="screenshots/cs457_blackjack_banner.png" alt="CS457 Blackjack: two-player Blackjack over TCP, JSON, client/server" width="100%">
+</p>
+
 # CS457-BlackJack-mills
 
 Two-player networked Blackjack for CS 457 (Computer Networks). The server is

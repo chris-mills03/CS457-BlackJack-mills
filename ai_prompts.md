@@ -236,3 +236,7 @@ protocol appears.
 - Cut suggestions that went beyond what Sprint 2 asks for, to keep the design at the right level for this stage.
 - Confirmed the Mermaid diagrams render on GitHub.
 - Updated the Sprint 1 specs only where my design changed and marked those changes as Sprint 2 updates.
+
+## 6. Other AI-Generated Assets
+
+- README banner (`screenshots/cs457_blackjack_banner.png`) generated with ChatGPT image generation.
