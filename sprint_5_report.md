@@ -28,21 +28,24 @@ message between either client and the server crosses the degraded link.
 | Parameter | Value applied |
 |---|---|
 | Link | `cm-R1` Gi0/3 ↔ `cm-Server` eth0 |
-| Latency | TODO ms (required 100–250 ms) |
-| Jitter | TODO ms (required 20 ms) |
-| Packet loss | TODO % (required 5–10 %) |
+| Latency | **150 ms**, applied in each direction (required 100–250 ms) |
+| Jitter | **20 ms** (required 20 ms) |
+| Packet loss | **8 %** (required 5–10 %) |
+| Bandwidth | 0 (unlimited) |
 
-![CML link condition on Gi0/3](screenshots/sprint5_link_condition.png)
+![CML link condition on cm-R1 G0/3 ↔ cm-Server: 150 ms latency, 20 ms jitter, 8 % loss](screenshots/sprint5_link_condition.png)
 
-> **TODO:** screenshot of the Link Condition panel showing these values,
-> saved as `screenshots/sprint5_link_condition.png`.
+*Left: the impaired link is G0/3 ↔ `cm-Server` (the condition marker
+is on that link), and the highlighted `cm-Client1` ↔ G0/1 link is where
+the packet capture ran. Right: the Link Condition panel for `cm-server`
+eth0 with the condition enabled.*
 
 **Check that the impairment is active.** Ping the server from Client 1
 before and after applying the condition. The round-trip time should jump by
 about the configured latency, and a few replies should be missing:
 
 ```text
-TODO: cm-Client1$ ping -c 20 192.168.20.100   (before: ~3 ms, 0% loss)
+TODO (optional; delete this block if skipped): cm-Client1$ ping -c 20 192.168.20.100   (before: ~3 ms, 0% loss)
 TODO: cm-Client1$ ping -c 20 192.168.20.100   (after: ~100+ ms, some loss)
 ```
 
@@ -59,66 +62,168 @@ TODO: cm-Client1$ ping -c 20 192.168.20.100   (after: ~100+ ms, some loss)
 
 ## A.2 Wireshark link-degradation analysis
 
-**File:** [`sprint_5_degraded_network.pcap`](sprint_5_degraded_network.pcap).
-Game traffic is TCP port 5457 (filter `tcp.port == 5457`).
+**File:** [`sprint_5_degraded_network.pcap`](sprint_5_degraded_network.pcap):
+176 frames over 260.6 s, captured on Client 1's access link (`cm-Client1`
+↔ R1 Gi0/1) while the impairment was active on the R1 ↔ server link. It
+holds one complete game for Client 1 (alias **Chris**,
+192.168.10.2:51346 ↔ 192.168.20.100:5457), in this order:
 
-### Summary of the capture
+- the DNS lookup of `server.mills.edu` (frames 2–3)
+- the TCP handshake (4–7)
+- five rounds of play, including Client 2 (Kyle) dropping and resuming
+  (frames 109 and 115)
+- the server's `GAME_OVER` and FIN (171–174)
 
-| Measure | Value |
-|---|---|
-| Capture duration / frames | TODO |
-| Game (TCP 5457) segments | TODO |
-| `tcp.analysis.retransmission` | TODO |
-| `tcp.analysis.fast_retransmission` | TODO |
-| `tcp.analysis.duplicate_ack` | TODO |
-| `tcp.analysis.out_of_order` / `lost_segment` | TODO |
-| Typical RTT to the server (`tcp.analysis.ack_rtt`) | TODO ms |
+Frame numbers below match Wireshark's **No.** column. Display filter for
+game traffic: `tcp.port == 5457`.
+
+**Why capture on Client 1's link?** All of Client 1's game traffic also
+crosses the impaired G0/3 link, so every effect of the impairment shows up
+in this capture. From the client's side of the impaired link, the two
+directions look different:
+
+- **Server → client losses** show up as gaps: "Previous segment not
+  captured", then the client's duplicate ACKs, then the server's
+  retransmission.
+- **Client → server losses** show up as the client's own retransmissions:
+  the original segment passes the capture point and is then dropped on G0/3.
+
+This vantage point also shows how the loss looks to a player's machine. The
+DNS lookup is visible too, because R1 answers it on G0/1.
+
+### Summary
+
+| Measure | Value | Wireshark filter |
+|---|---|---|
+| Game TCP segments | 135 (59 carrying data: 28,612 B server→client, 1,239 B client→server) | `tcp.port == 5457` |
+| **Retransmissions** | **7**: frames 5, 51, 80, 82, 125, 136, 149 | `tcp.analysis.retransmission` |
+| **Out-of-order** | **1**: frame 138, the lost segment re-sent after two duplicate ACKs (see A.2.2) | `tcp.analysis.out_of_order` |
+| **Duplicate ACKs** | **4**: frames 79, 135, 137, 150 | `tcp.analysis.duplicate_ack` |
+| Lost segments (gap before a frame) | 2: frames 78, 134 ("Previous segment not captured") | `tcp.analysis.lost_segment` |
+| Request → response time, no loss | 298–363 ms (median ≈ 328 ms), vs ~3 ms unimpaired (Sprint 4 ping) | `tcp.analysis.ack_rtt` |
+| Request → response time, with a retransmission | ≈ 1.15 s (frames 50→52 and 124→127) | |
+| TCP keepalive probes from the server | 11, every ~10.4 s of idle, all answered | `tcp.analysis.keep_alive` |
 
 ### A.2.1 TCP retransmissions (`tcp.analysis.retransmission`)
 
-![Retransmissions](screenshots/sprint5_retransmissions_annotated.png)
+![Frame 51: MOVE HIT retransmitted after an 814 ms RTO](screenshots/sprint5_retransmissions_annotated.png)
 
-TODO: annotated screenshot plus 2–3 sentences, for example: frame N carries
-a `STATE_UPDATE` from 192.168.20.100:5457. The link drops it, no ACK comes
-back within the retransmission timeout (RTO), and the server re-sends the
-same bytes (same sequence number) in frame M about ___ ms later.
+*Frames 50–56. Frame 50 is the original `MOVE HIT`; Wireshark shows "DPLAY"
+only because it guesses a protocol for the unregistered port 5457. Frame 51
+is the retransmission, with Wireshark's computed RTO of 814.051 ms. The
+payload pane shows the newline-terminated JSON frame. Wireshark uses
+**relative** sequence numbers, and so does this report.*
+
+| Frame | Direction | Retransmitted data | What happened |
+|---|---|---|---|
+| 5 | client → server | `SYN` | The first SYN (frame 4) was lost. With no SYN-ACK, the client re-sent it after **1.00 s**, Linux's initial retransmission timeout (RTO). This is a TCP timeout before the game even started. |
+| 51 | client → server | `MOVE HIT` (90 B) | Frame 50 got no ACK, so it was re-sent after **814 ms** (the RTO). The server's `STATE_UPDATE` (frame 52) arrived **1,161 ms** after the player pressed `h`, instead of the usual ~330 ms. |
+| 80 | server → client | `STATE_UPDATE` "Kyle bets 50" (Seq=11055, 557 B) | Dropped on the impaired link. The next segment (frame 78) arrived first, leaving a gap. Re-sent 322 ms later; see A.2.2. |
+| 82 | server → client | same segment again | A **spurious** retransmission. The client's ACK for frame 80 (frame 81) was still crossing the ~150 ms link when the server's timer fired. Harmless: the receiver discards the duplicate. |
+| 125 | client → server | `MOVE STAND` (92 B) | Frame 124 was lost. Re-sent after **617 ms**; the response (frame 127) came 1,150 ms after the original. |
+| 136 | server → client | Seq=21625 (361 B) | Linux's **tail loss probe**: it re-sends the last segment to draw an ACK that reveals the hole (see A.2.2). |
+| 138 | server → client | the lost Seq=20177 (1,448 B: "Dealer hits" + `ROUND_END`), labelled **`[TCP Out-Of-Order]`** | Re-sent by the server as soon as the second duplicate ACK (frame 137) reached it, **without waiting for the RTO**. That's a fast retransmit at the sender. Wireshark's labels follow from where it was captured: it only calls a segment a "fast retransmission" if it appears within 20 ms of the duplicate ACK, but here the round trip across the impaired link is ~290 ms. Because it arrived less than one handshake RTT (iRTT, 306 ms) after later data, Wireshark labels it out-of-order instead (A.2.2). |
+| 149 | server → client | `STATE_UPDATE` "Cards dealt" (608 B) | Spurious: the ACK (frame 148) was delayed by the link latency. The client answers with duplicate ACK 150. |
 
 ### A.2.2 Duplicate ACKs and out-of-order delivery (`tcp.analysis.duplicate_ack`)
 
-![Duplicate ACKs](screenshots/sprint5_dup_acks_annotated.png)
+![Frames 133–139: lost segment, duplicate ACKs, recovery](screenshots/sprint5_dup_acks_annotated.png)
 
-TODO: annotated screenshot plus explanation. When a segment is lost but
-later ones arrive, the receiver keeps acknowledging the last in-order byte.
-Each extra copy of that ACK is a duplicate ACK (`[TCP Dup ACK N#M]`). After
-three duplicates the sender does a fast retransmission without waiting for
-the RTO, and the receiver's next ACK jumps forward past the filled gap.
+*Frames 131–140 (loss and recovery 2 below). The detail pane for frame 139
+shows Wireshark's RTT for that ACK: 642.5 ms, against an iRTT of 306 ms.*
+
+**Loss and recovery 1 (frames 76–81):**
+
+1. Frame 76: the client ACKs everything up to byte **11055**.
+2. The server's next segment, "Kyle bets 50" (Seq=11055), is **dropped** on
+   the impaired link.
+3. Frame 78, "Cards dealt" (Seq=**11612**), arrives first. Wireshark flags
+   *Previous segment not captured* (out-of-order delivery). The client's TCP
+   **holds it in its buffer** and does not pass it to `client.py`.
+4. Frame 79: a **duplicate ACK**, still `Ack=11055`. The receiver is telling
+   the server which byte is missing.
+5. Frame 80: the server retransmits Seq=11055, filling the gap.
+6. Frame 81: the ACK **jumps to 12222** (= 11055 + 557 + 610), acknowledging
+   both segments at once. Only now does `client.py` receive them, **in the
+   right order**: "Kyle bets 50", then "Cards dealt".
+
+**Loss and recovery 2 (frames 133–139), shown in the screenshot:**
+
+1. Frame 133: ACK up to **20177**.
+2. A 1,448-byte segment (Seq=20177, holding "Dealer hits: 3H" + `ROUND_END`)
+   is dropped.
+3. Frame 134 (Seq=21625) arrives early: *Previous segment not captured*.
+4. Frames 135 and 137: **Dup ACK 133#1 and 133#2** (`Ack=20177`), with SACK
+   blocks (`SLE`/`SRE`) telling the server which later bytes the client
+   already holds. Between them, frame 136 is the tail loss probe.
+5. Frame 138: the missing Seq=20177 arrives **288 ms after the second
+   duplicate ACK**, one trip across the impaired link. So the server
+   re-sent it as soon as the duplicate ACK reached it, without waiting for
+   an RTO. Wireshark labels it `[TCP Out-Of-Order]` (see the table in A.2.1).
+6. Frame 139: the ACK jumps to **21986** (= 21625 + 361). The stream is
+   whole again, and the round's result reaches both players intact.
+
+Frame 150 is the receiver's duplicate ACK in response to the spurious
+retransmission in frame 149 (it already had those bytes).
 
 ### A.2.3 Timeouts and round-trip delay
 
-![RTT and delays](screenshots/sprint5_rtt_annotated.png)
+Wireshark's own measurements are in the two screenshots above:
 
-TODO: annotated screenshot (for example a `MOVE` and the `STATE_UPDATE` it
-triggers, with the **Time delta from previous displayed frame** column, or
-Statistics → TCP Stream Graphs → Round Trip Time). Note:
+- **iRTT 306.03 ms**, the handshake round trip
+- **RTO 814.051 ms** for frame 51
+- **RTT 642.5 ms** for the ACK in frame 139
 
-- normal RTT without impairment: ~3 ms (Sprint 4 ping)
-- RTT under impairment: ___ ms (latency ± jitter)
-- longest stall caused by a retransmission timeout: ___ ms
+The table adds the times between requests and responses:
+
+| Exchange | Frames | Time |
+|---|---|---|
+| DNS query → answer (R1 answers locally, not over the impaired link) | 2 → 3 | 31 ms |
+| `CONNECT` → `LOBBY_WAIT` | 8 → 10 | 298 ms |
+| `BET` → `STATE_UPDATE` | 20 → 21 | 305 ms |
+| `MOVE STAND` → `STATE_UPDATE` | 29 → 30 | 363 ms |
+| `MOVE HIT` → `STATE_UPDATE`, request lost and retransmitted | 50 → 51 → 52 | 814 ms RTO, 1,161 ms total |
+| `MOVE STAND` → `STATE_UPDATE`, request lost and retransmitted | 124 → 125 → 127 | 617 ms RTO, 1,150 ms total |
+| SYN timeout | 4 → 5 | 1,004 ms |
+
+- Every game exchange crosses the impaired link twice (request and
+  response). The ~300–360 ms round trip therefore matches the configured
+  150 ms in each direction plus up to 20 ms of jitter each way
+  (2 × 150 = 300 ms minimum). Unimpaired, the same round trip is
+  ~3 ms.
+- The DNS answer (31 ms) is the control case: R1 is the DNS server, so the
+  query never crosses the impaired Gi0/3 link. 31 ms is the same IOS
+  response time measured in Sprint 4 (33 ms).
+- A lost request costs one RTO (617–814 ms here; RTO = smoothed RTT +
+  4 × variation, so it grows with the delay and jitter) before the
+  retransmission, so the player waits ~1.15 s instead of ~0.33 s.
+- The 11 **TCP keepalive** probes (frames 17, 38, 48, …) come from the
+  server's keepalive settings (10 s idle). During quiet stretches, such as
+  waiting for a player to bet, they confirm the client is still alive. A
+  dead client would have been detected about 25 s after going silent.
 
 ### A.2.4 What this shows about the game
 
-TCP hides the loss from the application. Every message still arrives
-exactly once and in order, because the receiver holds out-of-order data
-until the gap is filled. The newline-delimited framing (`extract_frames`)
-also handles the uneven reads this creates: frames split across reads, or
-several frames in one read. The cost is **latency**: a lost segment delays
-every message behind it until the retransmission arrives (head-of-line
-blocking). Players see this as an occasional pause before the table
-redraws. No message is lost, duplicated or misparsed, and the game state
-stays consistent on both clients.
-
-TODO: confirm with what you saw (for example, "the game stayed playable;
-the longest pause was about ___ s").
+- **Nothing was lost, duplicated or reordered at the application level.**
+  TCP held the out-of-order segments (frames 78 and 134) until the
+  retransmissions filled the gaps, then delivered every `STATE_UPDATE`
+  exactly once and in order. The spurious retransmissions (82, 149) were
+  discarded by the receiver's TCP. The game finished all 5 rounds normally.
+- **The framing works on the real wire.** Frame 94 is a full 1,448-byte
+  segment holding two complete `STATE_UPDATE`s (*coalescing*) plus the start
+  of a third that **ends mid-JSON**. Frame 96 carries the remaining 360
+  bytes (*fragmentation*). `extract_frames()` keeps the partial bytes until
+  the `\n` arrives, as specified in [`sprint_1_protocol.md`](sprint_1_protocol.md) §2.
+- **The cost of loss is latency.** Because TCP delivers bytes in order, one
+  lost segment delays every message behind it (head-of-line blocking).
+  Players saw this as an occasional pause of about a second before the
+  table redrew.
+- **Reconnection under impairment.** While the link was impaired, Client 2
+  (Kyle) was disconnected mid-round. Frame 109 is the server telling Chris
+  "Kyle disconnected (ConnectionResetError). Waiting 60s...", and frame 115
+  is the **`STATE_RESUME`** 14 s later ("Kyle reconnected after 14s. Game
+  resumed"). Chris's own connection stayed up throughout (one SYN in the
+  whole capture), and his next move (frame 124) continued the same round.
 
 ## A.3 Stateful disconnect & reconnect
 
@@ -134,56 +239,145 @@ the longest pause was about ___ s").
 | 6. Resume | The server sends `GAME_START` (seat and rules) to the returning client, then **`STATE_RESUME`** (the full table) to **both** clients. Play continues from the same turn. | `_rejoin()` → `broadcast_state(msg_type="STATE_RESUME")` |
 | 7. Timeout | If the player doesn't return within 60 s, they forfeit and the other player gets `GAME_OVER` (`WIN_BY_FORFEIT`). | `tick()` → `_forfeit()` |
 
-### A.3.1 Abrupt disconnection: Client 1 console
+### A.3.1 Abrupt disconnection and rejoin: Client 2 (Kyle) console
+
+![cm-Client2: Ctrl+C, rerun with the same alias, STATE_RESUME](screenshots/sprint5_client2_ctrlc_resume.png)
 
 ```text
-TODO: paste from cm-Client1, e.g.
+ Last event: Cards dealt. Chris's turn
+================================================================
+ Waiting for Chris to play (PLAYER_1)...
 ^C
 Ctrl+C: connection dropped (no DISCONNECT sent). Your seat is held for 60 s.
 To rejoin with your saved state, run:
-  python3 client.py -i server.mills.edu -p 5457 -n Alice
+  python3 client.py -i server.mills.edu -p 5457 -n Kyle
+cm-Client2:~/CS457-BlackJack-mills# python3 client.py -i server.mills.edu -p 5457 -n Kyle
+Resolved server.mills.edu -> 192.168.20.100. Connecting to port 5457...
+================================================================
+                           GAME START
+                    You are PLAYER_2 (Kyle)
+                PLAYER_1: Chris   PLAYER_2: Kyle
+         Start balance 500  |  5 rounds  |  bets 10-500
+================================================================
+Type 'help' for commands.
+
+****************************************************************
+                          STATE_RESUME
+  RECONNECTED: your seat, cards, bet and balance are restored
+****************************************************************
 ```
+
+What Kyle's console shows:
+
+- **The drop.** Ctrl+C closes the socket abruptly (TCP RST) **without**
+  sending `DISCONNECT`, so it isn't a quit. The client prints the exact
+  command to rejoin.
+- **The rejoin.** The rerun resolves `server.mills.edu` through R1's DNS
+  again. The server replies with `GAME_START`, which tells the new process
+  its seat (`PLAYER_2`) and the table rules.
+- **The resume.** `STATE_RESUME` restores the table. "Start balance 500" in
+  the banner is the table rule. Kyle's actual balance (400) is in the
+  restored table (A.3.3 and A.3.4).
 
 ### A.3.2 Server catches the exception and preserves state
 
-```text
-TODO: paste from cm-Server, e.g.
-[WARNING] <Alice@192.168.10.2:...> connection lost abruptly: caught ConnectionResetError: [Errno 104] Connection reset by peer
-[WARNING] Alice (PLAYER_1) dropped: ConnectionResetError -> TEMPORARILY_DISCONNECTED, holding seat for 60s
-[INFO] PRESERVED STATE: round _/5, phase PLAYER_TURN, active PLAYER_1, dealer [...]
-[INFO] PRESERVED STATE: PLAYER_1 Alice: balance ___, bet ___, cards [...] ... [TEMPORARILY_DISCONNECTED]
-[INFO] PRESERVED STATE: PLAYER_2 Bob: ... [connected]
-```
-
-### A.3.3 Client 2 is notified and waits
+![cm-Server log: disconnect, preserved state, STATE_RESUME](screenshots/sprint5_server_reconnect_annotated.png)
 
 ```text
-TODO: paste from cm-Client2: the "** TEMPORARILY DISCONNECTED (__s to rejoin) **"
-row, "Last event: Alice disconnected (ConnectionResetError)...", and
-"Waiting for Alice to reconnect, __s left..."
+16:46:20 [INFO] FSM DEALING -> PLAYER_TURN (PLAYER_1 to act)
+16:46:20 [INFO] STATE_UPDATE [PLAYER_TURN r4] Cards dealt. Chris's turn
+16:46:24 [WARNING] <Kyle@192.168.11.2:48898> connection lost abruptly: caught ConnectionResetError: [Errno 104] Connection reset by peer
+16:46:24 [INFO] Closed connection <Kyle@192.168.11.2:48898>
+16:46:24 [WARNING] Kyle (PLAYER_2) dropped: ConnectionResetError -> TEMPORARILY_DISCONNECTED, holding seat for 60s
+16:46:24 [INFO] PRESERVED STATE: round 4/5, phase PLAYER_TURN, active PLAYER_1, dealer ['AC', '4D']
+16:46:24 [INFO] PRESERVED STATE: PLAYER_1 Chris: balance 350, bet 50, cards ['QS', 'KH'] (value 20), status PLAYING, W/L/P 0/2/1 [connected]
+16:46:24 [INFO] PRESERVED STATE: PLAYER_2 Kyle: balance 400, bet 50, cards ['4S', 'AD'] (value 15), status WAITING, W/L/P 1/2/0 [TEMPORARILY_DISCONNECTED]
+16:46:24 [INFO] STATE_UPDATE [PLAYER_TURN r4] Kyle disconnected (ConnectionResetError). Waiting 60s for them to reconnect...
 ```
+
+1. **Exception caught.** Kyle pressed Ctrl+C. His client closed with a TCP
+   RST, so the server's `recv()` raised `ConnectionResetError`. The server
+   caught it, closed only that socket, and kept running.
+2. **Seat held.** Kyle is marked `TEMPORARILY_DISCONNECTED` for the 60 s
+   grace period.
+3. **State preserved.** The game state in memory is logged: round 4/5, Chris
+   to act, the dealer's cards, both hands, bets, balances and win/loss
+   records.
+4. **Other player notified.** The `STATE_UPDATE` to Chris is frame 109 in the
+   pcap.
+
+### A.3.3 Client 1 (Chris) is notified, then sees the resume
+
+![cm-Client1: Kyle TEMPORARILY DISCONNECTED, then STATE_RESUME](screenshots/sprint5_client1_disconnect_resume.png)
+
+```text
+> Chris (you)            PLAYER_1             value 20
+   [Q♠] [K♥]                                  (drawn as ASCII-art cards)
+   bet 50   balance 350   PLAYING
+  Kyle                   PLAYER_2             value 15
+   [4♠] [A♦]
+   bet 50   balance 400   WAITING  ** TEMPORARILY DISCONNECTED (60s to rejoin) **
+----------------------------------------------------------------
+ Last event: Kyle disconnected (ConnectionResetError). Waiting 60s for them to reconnect...
+================================================================
+ >>> YOUR TURN: type 'hit' (h) or 'stand' (s)
+
+****************************************************************
+                          STATE_RESUME
+                   Kyle RECONNECTED after 14s
+****************************************************************
+================================================================
+ ROUND 4/5   PHASE: PLAYER_TURN
+----------------------------------------------------------------
+  DEALER                                      value ?
+   [A♣] [░░]
+```
+
+- **Chris is told right away.** His screen shows Kyle's row marked
+  `TEMPORARILY DISCONNECTED (60s to rejoin)`, the reason
+  (`ConnectionResetError`), and the countdown. This is the same
+  `STATE_UPDATE` as frame 109 of the pcap.
+- **Chris keeps his turn.** It was Chris's turn, so he still sees
+  `>>> YOUR TURN` while Kyle is away. As designed in Sprint 2, the game
+  pauses only when it needs input from the *missing* player.
+- **The resume.** When Kyle returns, Chris gets the `STATE_RESUME` banner
+  ("Kyle RECONNECTED after 14s", frame 115) and the table is redrawn: still
+  round 4/5, `PLAYER_TURN`, the dealer showing `A♣` with the hole card
+  hidden.
 
 ### A.3.4 Reconnection: `STATE_RESUME` without state loss
 
-```text
-TODO: paste from cm-Server:
-[INFO] Alice rejoined as PLAYER_1 from 192.168.10.2:... after __s; re-attached socket to the held session
-[INFO] STATE_RESUME [PLAYER_TURN r_] Alice reconnected after __s. Game resumed
-[INFO] PRESERVED STATE: ... (same cards, bet and balance as before the drop)
-```
+From the same server log:
 
 ```text
-TODO: paste from cm-Client1 after rerunning: the STATE_RESUME banner and the table
+16:46:34 [INFO] Accepted connection from 192.168.11.2:44448
+16:46:37 [INFO] RECV CONNECT from <?@192.168.11.2:44448>
+16:46:37 [INFO] Kyle rejoined as PLAYER_2 from 192.168.11.2:44448 after 13.7s; re-attached socket to the held session
+16:46:37 [INFO] STATE_RESUME [PLAYER_TURN r4] Kyle reconnected after 14s. Game resumed
+16:46:37 [INFO] PRESERVED STATE: round 4/5, phase PLAYER_TURN, active PLAYER_1, dealer ['AC', '4D']
+16:46:37 [INFO] PRESERVED STATE: PLAYER_1 Chris: balance 350, bet 50, cards ['QS', 'KH'] (value 20), status PLAYING, W/L/P 0/2/1 [connected]
+16:46:37 [INFO] PRESERVED STATE: PLAYER_2 Kyle: balance 400, bet 50, cards ['4S', 'AD'] (value 15), status WAITING, W/L/P 1/2/0 [connected]
+16:46:55 [INFO] RECV MOVE from <Chris@192.168.10.2:51346>
 ```
 
-**Result.** TODO: confirm in one or two sentences that the balance, bet,
-cards, round and active turn after `STATE_RESUME` match the `PRESERVED
-STATE` lines logged at the drop, and that the next move was accepted.
+The `STATE_RESUME` broadcast to Chris is frame 115 in the pcap.
 
-![Reconnection consoles](screenshots/sprint5_reconnect_consoles.png)
+Both clients received the `STATE_RESUME`. Kyle's banner is in A.3.1, and
+Chris's banner and redrawn table are in A.3.3.
 
-> **TODO (optional):** one screenshot with all three consoles during the
-> resume.
+**Result: no state was lost.** The `PRESERVED STATE` lines after the
+reconnect (16:46:37) are identical to the ones logged at the drop
+(16:46:24):
+
+- same round (4/5), phase (`PLAYER_TURN`) and active player (`PLAYER_1`)
+- same dealer cards (`AC 4D`)
+- same hands (`QS KH` / `4S AD`), bets (50/50), balances (350/400) and
+  W/L/P records
+
+Only Kyle's status changed, from `TEMPORARILY_DISCONNECTED` to
+`connected`. Kyle came back after 13.7 s, inside the 60 s grace period. The
+next message the server received was Chris's `MOVE` in the same round 4
+turn, so the game continued exactly where it stopped.
 
 ---
 
