@@ -8,7 +8,7 @@
 |---|---|
 | This report (Part A + Part B) | `sprint_5_report.md` |
 | Degraded-link capture | [`sprint_5_degraded_network.pcap`](sprint_5_degraded_network.pcap) |
-| Video walkthrough | TODO: [`sprint_5_video_walkthrough.mp4`](sprint_5_video_walkthrough.mp4) or a streamable link |
+| Video walkthrough | [`videos/sprint_5_video_walkthrough.mp4`](videos/sprint_5_video_walkthrough.mp4) (1080p30, H.264/AAC, 10 min) |
 | Codebase and earlier sprint docs | See [`README.md`](README.md) |
 
 ---
@@ -91,7 +91,7 @@ round-trip min/avg/max = 286.454/306.485/328.713 ms
    and rerun Client 1 with the same name to confirm the session resumes.
 5. Stop the capture and save it as `sprint_5_degraded_network.pcap`.
 
-## A.2 Wireshark link-degradation analysis
+## A.2 Wireshark link-degradation analysis 
 
 **File:** [`sprint_5_degraded_network.pcap`](sprint_5_degraded_network.pcap):
 176 frames over 260.6 s, captured on Client 1's access link (`cm-Client1`

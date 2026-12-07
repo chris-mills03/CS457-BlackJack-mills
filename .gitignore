@@ -216,3 +216,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Raw screen recordings (only the encoded MP4 is committed)
+videos/*.mkv
