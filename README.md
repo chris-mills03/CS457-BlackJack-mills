@@ -133,6 +133,8 @@ python3 tools/demo_session.py -p 5460        # scripted two-player game, logs to
 ├── sprint_4_network_report.md    # Sprint 4: network verification report
 ├── sprint_4_configs/             # Sprint 4: day-0 configs for each CML node
 ├── sprint_5_report.md            # Sprint 5: impairment, reconnection, architecture
+├── sprint_5_degraded_network.pcap   # Sprint 5: gameplay capture under link impairment
+├── sprint_5_video_walkthrough.mp4   # Sprint 5: narrated video walkthrough
 ├── screenshots/                  # images used in the reports
 └── ai_prompts.md                 # prompts used with AI coding tools
 ```
@@ -147,4 +149,4 @@ python3 tools/demo_session.py -p 5460        # scripted two-player game, logs to
 | 2 | [`sprint_2_concurrency.md`](sprint_2_concurrency.md): `selectors` event loop, turn enforcement, rejoin design |
 | 3 | [`server.py`](server.py), [`client.py`](client.py), [`demo/`](demo/) |
 | 4 | [`sprint_4_network_report.md`](sprint_4_network_report.md), [`sprint_4_topology.yaml`](sprint_4_topology.yaml) |
-| 5 | [`sprint_5_report.md`](sprint_5_report.md): link impairment testing, reconnection, architecture and retrospective |
+| 5 | [`sprint_5_report.md`](sprint_5_report.md): link impairment testing, reconnection, architecture and retrospective; [`sprint_5_degraded_network.pcap`](sprint_5_degraded_network.pcap), [`sprint_5_video_walkthrough.mp4`](sprint_5_video_walkthrough.mp4) |

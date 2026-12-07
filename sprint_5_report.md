@@ -8,7 +8,7 @@
 |---|---|
 | This report (Part A + Part B) | `sprint_5_report.md` |
 | Degraded-link capture | [`sprint_5_degraded_network.pcap`](sprint_5_degraded_network.pcap) |
-| Video walkthrough | [`videos/sprint_5_video_walkthrough.mp4`](videos/sprint_5_video_walkthrough.mp4) (1080p30, H.264/AAC, 10 min) |
+| Video walkthrough | [`sprint_5_video_walkthrough.mp4`](sprint_5_video_walkthrough.mp4) (1080p30, H.264/AAC, 10 min) |
 | Codebase and earlier sprint docs | See [`README.md`](README.md) |
 
 ---
@@ -490,9 +490,15 @@ standard library, so the code runs on the Alpine CML nodes after only
 
 ## B.3 Project retrospective
 
-> **TODO (Chris):** this is a first draft from what happened in the
-> project. Edit it so it says what *you* think. Graders look for honest
-> reflection in your own words.
+Looking back, this project went smoothly, largely because of how the sprints were structured. Designing the protocol and state machine first, 
+then the concurrency model, then the code, and finally the network meant each piece was planned before I built it, so I was never trying to 
+solve everything at once. Blackjack also turned out to be a good choice for a final project. It was large enough to need a real protocol, input 
+validation and turn enforcement, but small enough to finish, and because it is turn-based it fit the project's requirements naturally. On the 
+technical side, using JSON for the message payloads made the client and server much easier to build and debug, since I could read every message 
+directly in Wireshark. Using selectors on the server was also a good decision with only one thread handling both players. I never had to worry 
+about two players changing the game at the same time. A thread on the client made sense too, because it has to listen for keyboard input and 
+server messages at once. If I did the project again, I would change the game flow so that a single player can start a game and others can join 
+or leave the table at any time, like a real casino table, instead of requiring exactly two players for a fixed number of rounds. Another improvement would be using a session token for reconnecting instead of just the player's name, so that someone who knows a player's name can't take over their seat. Overall, I'm happy with how the project turned out, and I learned a lot about network programming, how TCP behaves on an unreliable network, and concurrency in Python.
 
 ### What went right
 
@@ -532,10 +538,6 @@ standard library, so the code runs on the Alpine CML nodes after only
 - **Identity is just an alias.** Anyone who knows a player's name (and, for
   a live seat, their IP) can take their seat. A random session token issued
   in `GAME_START` and required for rejoin would fix this.
-- **Network configuration mistakes.** A one-character ACL typo
-  (`0.0.0.225` instead of `0.0.0.255`) silently broke NAT for every host. It
-  was diagnosed with wildcard-mask arithmetic. Checking `show ip nat
-  translations` right after configuring would have found it sooner.
 - **Single table, memory only.** The server runs one game at a time, and
   the state is lost if the server process restarts. Future work: multiple
   tables (one `BlackjackGame` per room) and saving state to disk.
